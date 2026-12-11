@@ -1,0 +1,162 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --color-midnight: #070B19;
+    --color-navy: #0F172A;
+    --color-slateink: #1E293B;
+    --color-ice: #F4F7FC;
+    --color-royal: #2563EB;
+    --color-indigo: #4F46E5;
+    --color-sky: #38BDF8;
+  }
+
+  html,
+  body {
+    max-width: 100%;
+    overflow-x: clip;
+    scroll-behavior: smooth;
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  }
+
+  html {
+    background-color: #070B19;
+    color: #0F172A;
+  }
+
+  body {
+    background-color: #F4F7FC;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  #root {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: clip;
+  }
+}
+
+@layer components {
+  /* Bouton Signature Saphir -> Indigo -> Violet (texte blanc pur ultra-lisible) */
+  .btn-royal {
+    background: linear-gradient(135deg, #2563EB 0%, #4F46E5 52%, #7C3AED 100%);
+    color: #FFFFFF;
+    box-shadow:
+      0 14px 34px -8px rgba(79, 70, 229, 0.55),
+      inset 0 1px 0 rgba(255, 255, 255, 0.3);
+  }
+
+  .btn-royal:hover {
+    background: linear-gradient(135deg, #1D4ED8 0%, #4338CA 52%, #6D28D9 100%);
+    box-shadow:
+      0 20px 44px -8px rgba(79, 70, 229, 0.7),
+      inset 0 1px 0 rgba(255, 255, 255, 0.4);
+  }
+
+  /* Texte dégradé lumineux pour les titres dramatiques sur fond sombre */
+  .text-gradient-aurora {
+    background: linear-gradient(120deg, #7DD3FC 0%, #A5B4FC 50%, #DDD6FE 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+  }
+
+  /* Texte dégradé profond pour les accents sur fond clair */
+  .text-gradient-royal {
+    background: linear-gradient(120deg, #1D4ED8 0%, #4F46E5 55%, #7C3AED 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+  }
+
+  /* Micro-interaction : Bouton magnétique — scale(1.03) avec cubic-bezier(0.25, 0.46, 0.45, 0.94) */
+  .btn-magnetic {
+    transition:
+      transform 0.38s cubic-bezier(0.25, 0.46, 0.45, 0.94),
+      box-shadow 0.38s cubic-bezier(0.25, 0.46, 0.45, 0.94),
+      background-color 0.3s ease,
+      border-color 0.3s ease,
+      color 0.3s ease;
+    will-change: transform;
+  }
+
+  .btn-magnetic:hover {
+    transform: scale(1.03);
+  }
+
+  .btn-magnetic:active {
+    transform: scale(0.99);
+  }
+
+  /* Micro-interaction : Lift subtil translateY(-1px) sur les liens et éléments interactifs */
+  .interactive-lift {
+    transition:
+      transform 0.28s cubic-bezier(0.25, 0.46, 0.45, 0.94),
+      color 0.25s ease,
+      border-color 0.25s ease,
+      background-color 0.25s ease;
+  }
+
+  .interactive-lift:hover {
+    transform: translateY(-1px);
+  }
+
+  /* Soulignement animé Saphir & Azur */
+  .animated-underline {
+    position: relative;
+  }
+
+  .animated-underline::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    bottom: -3px;
+    width: 100%;
+    height: 2px;
+    border-radius: 9999px;
+    background: linear-gradient(90deg, #38BDF8, #6366F1);
+    transform: scaleX(0);
+    transform-origin: left center;
+    transition: transform 0.34s cubic-bezier(0.25, 0.46, 0.45, 0.94);
+  }
+
+  .animated-underline:hover::after,
+  .group:hover .animated-underline::after {
+    transform: scaleX(1);
+  }
+
+  /* Micro-interaction : Carte avec scale(1.01) et halo Saphir/Indigo */
+  .experience-card {
+    transition:
+      transform 0.42s cubic-bezier(0.25, 0.46, 0.45, 0.94),
+      box-shadow 0.42s cubic-bezier(0.25, 0.46, 0.45, 0.94),
+      border-color 0.35s ease;
+    will-change: transform;
+  }
+
+  .experience-card:hover {
+    transform: scale(1.01);
+    box-shadow:
+      0 26px 60px -18px rgba(15, 23, 42, 0.14),
+      0 12px 28px -12px rgba(79, 70, 229, 0.22);
+    border-color: rgba(79, 70, 229, 0.45);
+  }
+}
+
+/* Grille architecturale subtile Saphir */
+.architect-grid {
+  background-image:
+    linear-gradient(to right, rgba(99, 102, 241, 0.08) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(56, 189, 248, 0.06) 1px, transparent 1px);
+  background-size: 72px 72px;
+}
+
+.architect-grid-light {
+  background-image:
+    linear-gradient(to right, rgba(37, 99, 235, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(79, 70, 229, 0.045) 1px, transparent 1px);
+  background-size: 64px 64px;
+}
