@@ -2,19 +2,22 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import gsap from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import {
+  Activity,
   ArrowUpRight,
   Briefcase,
   Code2,
   Compass,
   Download,
+  Eye,
   Globe,
   GraduationCap,
   Layers,
   Mail,
   Menu,
-  Phone,
+  MessageCircle,
   Sparkles,
   TrendingUp,
+  Users,
   X,
 } from 'lucide-react';
 
@@ -146,18 +149,23 @@ const FORMATIONS = [
   },
 ];
 
+const WHATSAPP_URL =
+  'https://wa.me/22777063837?text=Bonjour%20Aichatou%2C%20je%20viens%20de%20visiter%20ton%20portfolio%20en%20ligne%20et%20j%27aimerais%20%C3%A9changer%20avec%20toi.';
+
 const CONTACT_LINKS = [
+  {
+    label: 'WhatsApp Direct',
+    value: '+227 77 06 38 37 · Discuter maintenant',
+    href: WHATSAPP_URL,
+    external: true,
+    isWhatsapp: true,
+    icon: MessageCircle,
+  },
   {
     label: 'Email Direct',
     value: 'aichatou.moussa@contact-pro.com',
     href: 'mailto:aichatou.moussa@contact-pro.com?subject=Opportunit%C3%A9%20%2F%20Projet%20Digital',
     icon: Mail,
-  },
-  {
-    label: 'Téléphone',
-    value: 'Sur rendez-vous · Appel découverte',
-    href: 'tel:+22790000000',
-    icon: Phone,
   },
   {
     label: 'LinkedIn',
@@ -189,11 +197,283 @@ const NAV_ITEMS = [
   { label: 'Contact', href: '#contact' },
 ];
 
+const ABACUS_BASE = 'https://abacus.jasoncameron.dev';
+const VISITS_NAMESPACE = 'aichatou-mo-cv-portfolio-2026';
+const LIVE_NAMESPACE = 'aichatou-mo-cv-live-v2';
+const PRESENCE_WINDOW_MS = 45000;
+let visitCountedForPageLoad = false;
+
+function formatCount(value) {
+  return new Intl.NumberFormat('fr-FR').format(Math.max(1, Number(value) || 1));
+}
+
+function useRealtimeVisitors() {
+  const [totalVisits, setTotalVisits] = useState(() => {
+    try {
+      const cached = Number(localStorage.getItem('amo_cached_total_visits') || 0);
+      return cached > 0 ? cached : 1;
+    } catch {
+      return 1;
+    }
+  });
+  const [liveVisitors, setLiveVisitors] = useState(1);
+  const [justUpdated, setJustUpdated] = useState(false);
+
+  useEffect(() => {
+    let isMounted = true;
+    const tabId = `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+    const peers = new Map();
+    let cloudLiveCount = 1;
+    let prevWindowCount = 1;
+    let lastWindowId = -1;
+    let pulseTimer = null;
+
+    const triggerPulse = () => {
+      if (!isMounted) return;
+      setJustUpdated(true);
+      if (pulseTimer) clearTimeout(pulseTimer);
+      pulseTimer = setTimeout(() => {
+        if (isMounted) setJustUpdated(false);
+      }, 1200);
+    };
+
+    const computeLive = () => {
+      const now = Date.now();
+      for (const [id, lastSeen] of peers.entries()) {
+        if (now - lastSeen > 10000) peers.delete(id);
+      }
+      const localOpenTabs = 1 + peers.size;
+      // Pendant les 4 premières secondes d'une nouvelle fenêtre, conserver le max pour éviter tout creux
+      const elapsedInWindow = now % PRESENCE_WINDOW_MS;
+      const effectiveCloud =
+        elapsedInWindow < 4500
+          ? Math.max(cloudLiveCount, prevWindowCount)
+          : cloudLiveCount;
+      return Math.max(1, effectiveCloud, localOpenTabs);
+    };
+
+    const refreshLiveState = () => {
+      if (!isMounted) return;
+      const next = computeLive();
+      setLiveVisitors((prev) => {
+        if (next !== prev) triggerPulse();
+        return next;
+      });
+    };
+
+    // Synchronisation instantanée entre onglets sur le même appareil
+    let channel = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel('amo_cv_realtime_presence');
+        channel.onmessage = (event) => {
+          const msg = event.data;
+          if (!msg || msg.tabId === tabId) return;
+          if (msg.type === 'PING' || msg.type === 'PONG') {
+            peers.set(msg.tabId, Date.now());
+            refreshLiveState();
+            if (msg.type === 'PING' && channel) {
+              channel.postMessage({ type: 'PONG', tabId });
+            }
+          } else if (msg.type === 'BYE') {
+            peers.delete(msg.tabId);
+            refreshLiveState();
+          } else if (msg.type === 'TOTAL_SYNC' && typeof msg.total === 'number') {
+            setTotalVisits((prev) => {
+              if (msg.total > prev) {
+                triggerPulse();
+                return msg.total;
+              }
+              return prev;
+            });
+          }
+        };
+        channel.postMessage({ type: 'PING', tabId });
+      } catch {
+        channel = null;
+      }
+    }
+
+    // Incrément global anti-cache mobile (Safari iOS / Chrome Android / navigateur WhatsApp)
+    const registerVisit = async () => {
+      const shouldIncrement = !visitCountedForPageLoad;
+      visitCountedForPageLoad = true;
+      const endpointAction = shouldIncrement ? 'hit' : 'get';
+
+      try {
+        const res = await fetch(
+          `${ABACUS_BASE}/${endpointAction}/${VISITS_NAMESPACE}/total_visits?t=${Date.now()}`,
+          {
+            method: 'GET',
+            mode: 'cors',
+            cache: 'no-store',
+          }
+        );
+        if (!res.ok) throw new Error('Counter request failed');
+        const data = await res.json();
+        if (isMounted && typeof data.value === 'number') {
+          setTotalVisits(data.value);
+          triggerPulse();
+          try {
+            localStorage.setItem('amo_cached_total_visits', String(data.value));
+          } catch {
+            // ignore
+          }
+          if (channel) {
+            channel.postMessage({ type: 'TOTAL_SYNC', tabId, total: data.value });
+          }
+        }
+      } catch {
+        try {
+          const nextLocal =
+            Number(localStorage.getItem('amo_cached_total_visits') || 0) +
+            (shouldIncrement ? 1 : 0);
+          const safeVal = Math.max(1, nextLocal);
+          localStorage.setItem('amo_cached_total_visits', String(safeVal));
+          if (isMounted) setTotalVisits(safeVal);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    // Lecture rapide (toutes les 4s) avec anti-cache pour voir les visites des amis en direct
+    const pollTotalVisits = async () => {
+      try {
+        const res = await fetch(
+          `${ABACUS_BASE}/get/${VISITS_NAMESPACE}/total_visits?t=${Date.now()}`,
+          {
+            method: 'GET',
+            mode: 'cors',
+            cache: 'no-store',
+          }
+        );
+        if (!res.ok) return;
+        const data = await res.json();
+        if (isMounted && typeof data.value === 'number') {
+          setTotalVisits((prev) => {
+            if (data.value > prev) {
+              triggerPulse();
+              try {
+                localStorage.setItem('amo_cached_total_visits', String(data.value));
+              } catch {
+                // ignore
+              }
+              return data.value;
+            }
+            return prev;
+          });
+        }
+      } catch {
+        // ignore network hiccup
+      }
+    };
+
+    // Présence active en temps réel entre tous les téléphones et ordinateurs connectés
+    const syncCloudPresence = async () => {
+      const windowId = Math.floor(Date.now() / PRESENCE_WINDOW_MS);
+      if (lastWindowId !== -1 && lastWindowId !== windowId) {
+        prevWindowCount = cloudLiveCount;
+      }
+      lastWindowId = windowId;
+
+      let alreadyHitThisWindow = false;
+      try {
+        alreadyHitThisWindow =
+          sessionStorage.getItem('amo_live_window_id') === String(windowId);
+      } catch {
+        alreadyHitThisWindow = false;
+      }
+
+      try {
+        const action = alreadyHitThisWindow ? 'get' : 'hit';
+        const res = await fetch(
+          `${ABACUS_BASE}/${action}/${LIVE_NAMESPACE}/w_${windowId}?t=${Date.now()}`,
+          {
+            method: 'GET',
+            mode: 'cors',
+            cache: 'no-store',
+          }
+        );
+        if (res.ok) {
+          if (!alreadyHitThisWindow) {
+            try {
+              sessionStorage.setItem('amo_live_window_id', String(windowId));
+            } catch {
+              // ignore
+            }
+          }
+          const data = await res.json();
+          if (typeof data.value === 'number') {
+            cloudLiveCount = Math.max(1, data.value);
+            refreshLiveState();
+          }
+        }
+      } catch {
+        refreshLiveState();
+      }
+    };
+
+    registerVisit();
+    syncCloudPresence();
+
+    const localInterval = setInterval(() => {
+      if (channel) channel.postMessage({ type: 'PING', tabId });
+      refreshLiveState();
+    }, 3000);
+
+    const cloudInterval = setInterval(() => {
+      pollTotalVisits();
+      syncCloudPresence();
+    }, 4500);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        pollTotalVisits();
+        syncCloudPresence();
+      }
+    };
+
+    const handleUnload = () => {
+      if (channel) {
+        try {
+          channel.postMessage({ type: 'BYE', tabId });
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('beforeunload', handleUnload);
+
+    return () => {
+      isMounted = false;
+      if (pulseTimer) clearTimeout(pulseTimer);
+      clearInterval(localInterval);
+      clearInterval(cloudInterval);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('beforeunload', handleUnload);
+      handleUnload();
+      if (channel) {
+        try {
+          channel.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
+
+  return { totalVisits, liveVisitors, justUpdated };
+}
+
 export default function App() {
   const rootRef = useRef(null);
   const heroSectionRef = useRef(null);
   const [pastHero, setPastHero] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const { totalVisits, liveVisitors, justUpdated } = useRealtimeVisitors();
 
   // Géométrie du Radar SVG à 5 axes avec labels lisibles et bien espacés
   const radarGeometry = useMemo(() => {
@@ -689,13 +969,13 @@ export default function App() {
         {/* Menu Mobile Flottant */}
         {mobileMenuOpen && (
           <div className="md:hidden mt-2 rounded-[1.75rem] bg-midnight/98 backdrop-blur-xl border border-indigo-400/40 p-4 text-white shadow-[0_24px_60px_-12px_rgba(7,11,25,0.65)]">
-            <ul className="flex flex-col gap-1.5 text-base font-semibold">
+            <ul className="flex flex-col gap-1 text-base font-semibold">
               {NAV_ITEMS.map((item) => (
                 <li key={item.href}>
                   <a
                     href={item.href}
                     onClick={() => setMobileMenuOpen(false)}
-                    className="flex items-center justify-between rounded-[1.25rem] px-4 py-3 text-white hover:bg-indigo-500/20 transition-colors"
+                    className="flex items-center justify-between rounded-[1.25rem] px-4 py-3 text-white active:bg-indigo-500/25 hover:bg-indigo-500/20 transition-colors"
                   >
                     <span>{item.label}</span>
                     <ArrowUpRight className="h-4 w-4 text-sky-300" />
@@ -703,7 +983,17 @@ export default function App() {
                 </li>
               ))}
             </ul>
-            <div className="mt-3 pt-3 border-t border-white/15">
+            <div className="mt-3 pt-3 border-t border-white/15 grid grid-cols-1 gap-2.5">
+              <a
+                href={WHATSAPP_URL}
+                target="_blank"
+                rel="noreferrer"
+                onClick={() => setMobileMenuOpen(false)}
+                className="flex w-full items-center justify-center gap-2 rounded-full bg-emerald-500 hover:bg-emerald-600 py-3 text-sm font-bold text-white shadow-md transition-colors"
+              >
+                <MessageCircle className="h-4 w-4" />
+                <span>WhatsApp · +227 77 06 38 37</span>
+              </a>
               <a
                 href={PROFILE.cvUrl}
                 download={PROFILE.cvDownloadName}
@@ -719,11 +1009,11 @@ export default function App() {
       </header>
 
       <main className="w-full max-w-full overflow-x-clip">
-        {/* B. SECTION HERO — "La Première Impression" (Nuit Saphir, Halo Indigo & Blanc Pur) */}
+        {/* B. SECTION HERO — "La Première Impression" (Mobile-First 100svh, lisible d'un seul coup d'œil) */}
         <section
           id="hero"
           ref={heroSectionRef}
-          className="relative flex min-h-[100dvh] w-full items-center justify-center overflow-hidden bg-midnight px-4 sm:px-8 pt-24 sm:pt-28 pb-14 sm:pb-16 text-white"
+          className="relative flex min-h-[100svh] w-full items-center justify-center overflow-hidden bg-midnight px-4 sm:px-8 pt-20 sm:pt-28 pb-10 sm:pb-16 text-white"
         >
           {/* Image d'architecture moderne + Overlay Nuit Saphir profond */}
           <img
@@ -743,33 +1033,33 @@ export default function App() {
           {/* Halos lumineux grand format Saphir / Indigo / Azur */}
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute -top-24 left-1/4 h-80 w-80 sm:h-[30rem] sm:w-[30rem] rounded-full bg-royal/30 blur-[130px]"
+            className="pointer-events-none absolute -top-24 left-1/4 h-72 w-72 sm:h-[30rem] sm:w-[30rem] rounded-full bg-royal/30 blur-[125px]"
           />
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute bottom-0 right-1/4 h-72 w-72 sm:h-[26rem] sm:w-[26rem] rounded-full bg-royal-violet/25 blur-[130px]"
+            className="pointer-events-none absolute bottom-0 right-1/4 h-64 w-64 sm:h-[26rem] sm:w-[26rem] rounded-full bg-royal-violet/25 blur-[125px]"
           />
 
           <div className="relative z-10 mx-auto flex w-full max-w-5xl flex-col items-center text-center min-w-0">
             {/* Photo de profil placeholder entourée d'un anneau Saphir-Azur */}
-            <div data-hero-item className="relative mb-6 sm:mb-7">
-              <div className="flex h-28 w-28 sm:h-36 sm:w-36 items-center justify-center rounded-full border-2 border-sky-400 bg-gradient-to-br from-[#1E293B] via-[#0F172A] to-[#070B19] shadow-[0_22px_55px_-12px_rgba(0,0,0,0.8),0_0_40px_-6px_rgba(56,189,248,0.4)]">
-                <span className="font-sans text-2xl sm:text-3xl font-extrabold tracking-tight text-white">
+            <div data-hero-item className="relative mb-4 sm:mb-7">
+              <div className="flex h-24 w-24 sm:h-36 sm:w-36 items-center justify-center rounded-full border-2 border-sky-400 bg-gradient-to-br from-[#1E293B] via-[#0F172A] to-[#070B19] shadow-[0_22px_55px_-12px_rgba(0,0,0,0.8),0_0_40px_-6px_rgba(56,189,248,0.4)]">
+                <span className="font-sans text-xl sm:text-3xl font-extrabold tracking-tight text-white">
                   {PROFILE.initials}
                 </span>
               </div>
               <span
                 title="Disponible pour collaborations"
-                className="absolute bottom-1.5 right-1.5 sm:bottom-2 sm:right-2 flex h-4 w-4 items-center justify-center rounded-full bg-midnight ring-2 ring-midnight"
+                className="absolute bottom-1 right-1 sm:bottom-2 sm:right-2 flex h-4 w-4 items-center justify-center rounded-full bg-midnight ring-2 ring-midnight"
               >
-                <span className="h-3 w-3 rounded-full bg-sky-400" />
+                <span className="h-2.5 w-2.5 sm:h-3 sm:w-3 rounded-full bg-emerald-400" />
               </span>
             </div>
 
             {/* Étiquette supérieure bien lisible */}
             <div
               data-hero-item
-              className="mb-4 sm:mb-5 inline-flex max-w-full items-center gap-2.5 rounded-full border border-indigo-400/45 bg-indigo-500/20 px-4 sm:px-5 py-1.5 font-mono text-xs sm:text-sm font-semibold uppercase tracking-[0.14em] sm:tracking-[0.18em] text-sky-200"
+              className="mb-3.5 sm:mb-5 inline-flex max-w-full items-center gap-2 rounded-full border border-indigo-400/45 bg-indigo-500/20 px-3.5 sm:px-5 py-1.5 font-mono text-[11px] sm:text-sm font-semibold uppercase tracking-[0.12em] sm:tracking-[0.18em] text-sky-200"
             >
               <span className="h-2 w-2 shrink-0 rounded-full bg-sky-400" />
               <span className="truncate">Portfolio Personnel · Édition 2026</span>
@@ -778,7 +1068,7 @@ export default function App() {
             {/* Nom massif en Blanc Pur */}
             <h1
               data-hero-item
-              className="w-full font-sans text-[2.15rem] min-[375px]:text-4xl sm:text-6xl md:text-7xl lg:text-[5.25rem] font-extrabold tracking-[-0.035em] leading-[1.08] sm:leading-[1.03] text-white break-words"
+              className="w-full font-sans text-[1.95rem] min-[375px]:text-[2.25rem] sm:text-6xl md:text-7xl lg:text-[5.25rem] font-extrabold tracking-[-0.035em] leading-[1.08] sm:leading-[1.03] text-white break-words"
             >
               {PROFILE.fullName}
             </h1>
@@ -786,27 +1076,27 @@ export default function App() {
             {/* Titre professionnel lumineux en Serif Italique Aurora */}
             <p
               data-hero-item
-              className="mt-4 sm:mt-5 max-w-3xl font-serif italic text-2xl sm:text-3xl md:text-[2.45rem] font-medium leading-snug text-gradient-aurora px-1"
+              className="mt-3 sm:mt-5 max-w-3xl font-serif italic text-[1.35rem] min-[375px]:text-2xl sm:text-3xl md:text-[2.45rem] font-medium leading-snug text-gradient-aurora px-1"
             >
               {PROFILE.professionalTitle}
             </p>
 
-            {/* 3 indicateurs stats grands et très lisibles */}
+            {/* 3 indicateurs stats — grille mobile-first ultra propre */}
             <div
               data-hero-item
-              className="mt-7 sm:mt-8 flex flex-wrap items-center justify-center gap-x-4 sm:gap-x-5 gap-y-2 rounded-[1.5rem] sm:rounded-full border border-indigo-400/35 bg-white/10 px-5 sm:px-7 py-3.5 font-mono text-xs sm:text-sm font-medium text-white backdrop-blur-md max-w-full"
+              className="mt-5 sm:mt-8 flex flex-wrap items-center justify-center gap-x-3.5 sm:gap-x-5 gap-y-1.5 rounded-2xl sm:rounded-full border border-indigo-400/35 bg-white/10 px-4 sm:px-7 py-2.5 sm:py-3.5 font-mono text-xs sm:text-sm font-medium text-white backdrop-blur-md w-full max-w-md sm:w-auto sm:max-w-full"
             >
               {PROFILE.stats.map((stat, index) => (
                 <React.Fragment key={stat.label}>
                   {index > 0 && (
                     <span
                       aria-hidden="true"
-                      className="hidden min-[430px]:inline text-sky-400 font-bold select-none"
+                      className="hidden sm:inline text-sky-400 font-bold select-none"
                     >
                       |
                     </span>
                   )}
-                  <span className="px-1 min-[430px]:px-0">
+                  <span className="px-1 sm:px-0">
                     <strong className="font-bold text-sky-300">{stat.value}</strong>{' '}
                     <span className="text-white">{stat.label}</span>
                   </span>
@@ -814,15 +1104,66 @@ export default function App() {
               ))}
             </div>
 
-            {/* Deux boutons CTA */}
+            {/* Compteur d'audience en temps réel Mobile-First (2 colonnes côte à côte sur mobile, pilule sur desktop) */}
             <div
               data-hero-item
-              className="mt-8 sm:mt-10 flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-3.5 sm:gap-4 w-full max-w-md sm:max-w-none sm:w-auto"
+              aria-live="polite"
+              className={`mt-3.5 sm:mt-4 w-full max-w-md sm:w-auto sm:max-w-full rounded-2xl sm:rounded-full border p-3 sm:px-6 sm:py-3 backdrop-blur-xl transition-all duration-500 ${
+                justUpdated
+                  ? 'border-emerald-400/80 bg-emerald-500/20 shadow-[0_0_34px_-5px_rgba(52,211,153,0.5)]'
+                  : 'border-emerald-400/40 bg-midnight/85 shadow-[0_14px_34px_-12px_rgba(0,0,0,0.55)]'
+              }`}
+            >
+              <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center justify-center gap-2 sm:gap-5">
+                {/* Bloc 1 : Visiteurs en direct */}
+                <div className="flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2.5 rounded-xl sm:rounded-none bg-white/[0.06] sm:bg-transparent px-2.5 py-2 sm:p-0">
+                  <div className="inline-flex items-center gap-2">
+                    <span className="relative flex h-2.5 w-2.5 shrink-0">
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-85" />
+                      <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400" />
+                    </span>
+                    <span className="font-mono text-lg sm:text-xl font-extrabold text-emerald-300 tabular-nums leading-none">
+                      {formatCount(liveVisitors)}
+                    </span>
+                  </div>
+                  <span className="font-sans text-[11.5px] sm:text-sm font-semibold text-white">
+                    {liveVisitors > 1 ? 'En direct' : 'En direct'}
+                  </span>
+                </div>
+
+                <span
+                  aria-hidden="true"
+                  className="hidden sm:inline h-4 w-[1px] bg-white/20"
+                />
+
+                {/* Bloc 2 : Nombre total de visites */}
+                <div className="flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 rounded-xl sm:rounded-none bg-white/[0.06] sm:bg-transparent px-2.5 py-2 sm:p-0">
+                  <div className="inline-flex items-center gap-1.5">
+                    <Eye className="h-4 w-4 shrink-0 text-sky-300" />
+                    <span className="font-mono text-lg sm:text-xl font-extrabold text-sky-300 tabular-nums leading-none">
+                      {formatCount(totalVisits)}
+                    </span>
+                  </div>
+                  <span className="font-sans text-[11.5px] sm:text-sm font-semibold text-white">
+                    {totalVisits > 1 ? 'Visites totales' : 'Visite totale'}
+                  </span>
+                </div>
+
+                <span className="hidden sm:inline-flex rounded-full border border-emerald-400/40 bg-emerald-500/20 px-2.5 py-0.5 font-mono text-[11px] font-bold uppercase tracking-wider text-emerald-200">
+                  Live
+                </span>
+              </div>
+            </div>
+
+            {/* Boutons CTA Mobile-First (pleine largeur tactile sur mobile) */}
+            <div
+              data-hero-item
+              className="mt-6 sm:mt-9 grid grid-cols-1 sm:flex sm:flex-row items-stretch sm:items-center justify-center gap-3 sm:gap-4 w-full max-w-md sm:max-w-none sm:w-auto"
             >
               <a
                 href={PROFILE.cvUrl}
                 download={PROFILE.cvDownloadName}
-                className="btn-royal btn-magnetic inline-flex w-full sm:w-auto items-center justify-center gap-2.5 rounded-full px-7 sm:px-8 py-4 font-sans text-sm sm:text-base font-bold"
+                className="btn-royal btn-magnetic inline-flex min-h-[48px] w-full sm:w-auto items-center justify-center gap-2.5 rounded-full px-7 sm:px-8 py-3.5 sm:py-4 font-sans text-sm sm:text-base font-bold"
               >
                 <Download className="h-4 w-4 shrink-0" />
                 <span>Télécharger CV</span>
@@ -830,7 +1171,7 @@ export default function App() {
 
               <a
                 href="#contact"
-                className="btn-magnetic inline-flex w-full sm:w-auto items-center justify-center gap-2 rounded-full border-2 border-indigo-400/50 bg-white/[0.08] hover:border-sky-400 hover:bg-indigo-500/20 px-7 sm:px-8 py-4 font-sans text-sm sm:text-base font-semibold text-white"
+                className="btn-magnetic inline-flex min-h-[48px] w-full sm:w-auto items-center justify-center gap-2 rounded-full border-2 border-indigo-400/50 bg-white/[0.08] hover:border-sky-400 hover:bg-indigo-500/20 px-7 sm:px-8 py-3.5 sm:py-4 font-sans text-sm sm:text-base font-semibold text-white"
               >
                 <span>Me contacter</span>
                 <ArrowUpRight className="h-4 w-4 text-sky-300 shrink-0" />
@@ -1328,30 +1669,32 @@ export default function App() {
                   Un produit digital à concevoir, un prototype SaaS à lancer en vibe coding ou une collaboration entrepreneuriale ? Donnons forme à une expérience claire, ambitieuse et mémorable.
                 </p>
 
-                <div className="pt-2 flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-3.5 sm:gap-4">
+                <div className="pt-2 grid grid-cols-1 sm:flex sm:flex-row flex-wrap items-stretch sm:items-center gap-3 sm:gap-3.5">
                   <a
-                    href="mailto:aichatou.moussa@contact-pro.com?subject=Collaboration%20avec%20Aichatou%20Moussa%20Ousmane"
-                    className="btn-royal btn-magnetic inline-flex items-center justify-center gap-2.5 rounded-full px-7 sm:px-8 py-4 font-sans text-sm sm:text-base font-bold"
+                    href={WHATSAPP_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="btn-magnetic inline-flex min-h-[50px] items-center justify-center gap-2.5 rounded-full bg-emerald-500 hover:bg-emerald-600 px-7 sm:px-8 py-3.5 sm:py-4 font-sans text-sm sm:text-base font-bold text-white shadow-[0_16px_36px_-10px_rgba(16,185,129,0.55)]"
                   >
-                    <Mail className="h-4 w-4 shrink-0" />
-                    <span>Envoyer un message</span>
+                    <MessageCircle className="h-5 w-5 shrink-0" />
+                    <span>WhatsApp · +227 77 06 38 37</span>
                   </a>
 
                   <a
                     href={PROFILE.cvUrl}
                     download={PROFILE.cvDownloadName}
-                    className="btn-magnetic inline-flex items-center justify-center gap-2.5 rounded-full border-2 border-indigo-400/50 bg-white/[0.08] hover:border-sky-400 hover:bg-indigo-500/20 px-6 py-4 font-sans text-sm sm:text-base font-semibold text-white"
+                    className="btn-royal btn-magnetic inline-flex min-h-[50px] items-center justify-center gap-2.5 rounded-full px-6 py-3.5 sm:py-4 font-sans text-sm sm:text-base font-bold"
                   >
-                    <Download className="h-4 w-4 shrink-0 text-sky-300" />
+                    <Download className="h-4 w-4 shrink-0" />
                     <span>Télécharger mon CV</span>
                   </a>
                 </div>
               </div>
 
-              {/* Grille de liens avec texte grand et lumineux */}
+              {/* Grille de liens avec mise en avant WhatsApp Direct */}
               <div
                 data-contact-grid
-                className="min-w-0 lg:col-span-6 grid grid-cols-[minmax(0,1fr)] gap-3.5"
+                className="min-w-0 lg:col-span-6 grid grid-cols-[minmax(0,1fr)] gap-3 sm:gap-3.5"
               >
                 {CONTACT_LINKS.map((item) => {
                   const Icon = item.icon;
@@ -1362,14 +1705,28 @@ export default function App() {
                       href={item.href}
                       target={item.external ? '_blank' : undefined}
                       rel={item.external ? 'noreferrer' : undefined}
-                      className="group interactive-lift min-w-0 overflow-hidden flex items-center justify-between gap-3 sm:gap-4 rounded-[1.5rem] sm:rounded-[2rem] border border-indigo-300/35 bg-white/[0.08] px-4 sm:px-6 py-4 hover:border-sky-400/75 hover:bg-white/[0.14]"
+                      className={`group interactive-lift min-w-0 overflow-hidden flex items-center justify-between gap-3 sm:gap-4 rounded-2xl sm:rounded-[2rem] border px-4 sm:px-6 py-3.5 sm:py-4 ${
+                        item.isWhatsapp
+                          ? 'border-emerald-400/60 bg-emerald-500/15 hover:border-emerald-300 hover:bg-emerald-500/25 shadow-[0_12px_30px_-10px_rgba(16,185,129,0.35)]'
+                          : 'border-indigo-300/35 bg-white/[0.08] hover:border-sky-400/75 hover:bg-white/[0.14]'
+                      }`}
                     >
-                      <div className="flex items-center gap-3.5 sm:gap-4 min-w-0 flex-1">
-                        <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-royal to-royal-violet text-white shadow-md">
-                          <Icon className="h-4 w-4" />
+                      <div className="flex items-center gap-3 sm:gap-4 min-w-0 flex-1">
+                        <span
+                          className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white shadow-md ${
+                            item.isWhatsapp
+                              ? 'bg-emerald-500'
+                              : 'bg-gradient-to-br from-royal to-royal-violet'
+                          }`}
+                        >
+                          <Icon className="h-5 w-5" />
                         </span>
                         <div className="min-w-0 flex-1">
-                          <p className="font-mono text-xs font-bold uppercase tracking-wider text-sky-300">
+                          <p
+                            className={`font-mono text-xs font-bold uppercase tracking-wider ${
+                              item.isWhatsapp ? 'text-emerald-300' : 'text-sky-300'
+                            }`}
+                          >
                             {item.label}
                           </p>
                           <p className="truncate font-sans text-sm sm:text-base font-semibold text-white mt-0.5">
@@ -1377,7 +1734,11 @@ export default function App() {
                           </p>
                         </div>
                       </div>
-                      <ArrowUpRight className="h-5 w-5 shrink-0 text-sky-300 transition-transform duration-300 group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+                      <ArrowUpRight
+                        className={`h-5 w-5 shrink-0 transition-transform duration-300 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 ${
+                          item.isWhatsapp ? 'text-emerald-300' : 'text-sky-300'
+                        }`}
+                      />
                     </a>
                   );
                 })}
@@ -1387,30 +1748,85 @@ export default function App() {
         </section>
       </main>
 
-      {/* H. PIED DE PAGE */}
+      {/* H. PIED DE PAGE AVEC TABLEAU D'AUDIENCE EN TEMPS RÉEL */}
       <footer className="w-full overflow-x-clip rounded-t-[2.5rem] sm:rounded-t-[4rem] bg-midnight px-5 sm:px-10 py-10 sm:py-14 text-white border-t border-indigo-400/25">
-        <div className="mx-auto max-w-6xl flex flex-col sm:flex-row items-center justify-between gap-5 sm:gap-6">
-          <div className="flex flex-col sm:flex-row items-center gap-1.5 sm:gap-4 text-center sm:text-left min-w-0">
-            <span className="font-sans text-base font-extrabold tracking-tight text-white">
-              {PROFILE.fullName}
-            </span>
-            <span aria-hidden="true" className="hidden sm:inline text-sky-400 font-bold">
-              ·
-            </span>
-            <span className="font-sans text-sm font-medium text-slate-200">
-              Fait avec le vibe coding · {new Date().getFullYear()}
-            </span>
+        <div className="mx-auto max-w-6xl space-y-8">
+          {/* Bandeau Compteurs Visiteurs en Temps Réel */}
+          <div
+            aria-live="polite"
+            className="rounded-[1.75rem] sm:rounded-[2.25rem] border border-indigo-400/35 bg-gradient-to-r from-[#0D1633] via-[#111C42] to-[#191642] p-5 sm:p-7 shadow-[0_20px_50px_-20px_rgba(37,99,235,0.35)]"
+          >
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+              <div className="space-y-1 min-w-0">
+                <div className="inline-flex items-center gap-2 font-mono text-xs font-bold uppercase tracking-[0.16em] text-sky-300">
+                  <Activity className="h-4 w-4 text-emerald-400" />
+                  <span>Statistiques d&apos;audience en direct</span>
+                </div>
+                <p className="font-sans text-sm sm:text-base font-medium text-slate-200">
+                  Suivi instantané des personnes connectées et du total des visites sur le portfolio.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 sm:gap-4 shrink-0">
+                {/* Carte En Direct */}
+                <div className="flex flex-col sm:flex-row items-start sm:items-center gap-2.5 sm:gap-3.5 rounded-2xl sm:rounded-[1.5rem] border border-emerald-400/35 bg-white/[0.07] px-3.5 sm:px-5 py-3.5">
+                  <span className="flex h-9 w-9 sm:h-11 sm:w-11 shrink-0 items-center justify-center rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300">
+                    <span className="relative flex h-2.5 w-2.5 sm:h-3 sm:w-3">
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-80" />
+                      <span className="relative inline-flex h-2.5 w-2.5 sm:h-3 sm:w-3 rounded-full bg-emerald-400" />
+                    </span>
+                  </span>
+                  <div className="min-w-0">
+                    <p className="font-mono text-xl sm:text-3xl font-extrabold text-emerald-300 leading-none tabular-nums">
+                      {formatCount(liveVisitors)}
+                    </p>
+                    <p className="mt-1 font-sans text-xs sm:text-sm font-semibold text-white">
+                      En ligne
+                    </p>
+                  </div>
+                </div>
+
+                {/* Carte Total Visites */}
+                <div className="flex flex-col sm:flex-row items-start sm:items-center gap-2.5 sm:gap-3.5 rounded-2xl sm:rounded-[1.5rem] border border-sky-400/35 bg-white/[0.07] px-3.5 sm:px-5 py-3.5">
+                  <span className="flex h-9 w-9 sm:h-11 sm:w-11 shrink-0 items-center justify-center rounded-full bg-sky-500/20 border border-sky-400/40 text-sky-300">
+                    <Users className="h-4 w-4 sm:h-5 sm:w-5" />
+                  </span>
+                  <div className="min-w-0">
+                    <p className="font-mono text-xl sm:text-3xl font-extrabold text-sky-300 leading-none tabular-nums">
+                      {formatCount(totalVisits)}
+                    </p>
+                    <p className="mt-1 font-sans text-xs sm:text-sm font-semibold text-white">
+                      Visites totales
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
 
-          {/* Indicateur "En ligne" */}
-          <div className="inline-flex items-center gap-2.5 rounded-full border border-emerald-400/35 bg-emerald-500/10 px-4 py-2">
-            <span className="relative flex h-2.5 w-2.5">
-              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400" />
-            </span>
-            <span className="font-mono text-xs font-bold uppercase tracking-widest text-emerald-200">
-              En ligne
-            </span>
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-5 sm:gap-6 pt-2 border-t border-white/10">
+            <div className="flex flex-col sm:flex-row items-center gap-1.5 sm:gap-4 text-center sm:text-left min-w-0">
+              <span className="font-sans text-base font-extrabold tracking-tight text-white">
+                {PROFILE.fullName}
+              </span>
+              <span aria-hidden="true" className="hidden sm:inline text-sky-400 font-bold">
+                ·
+              </span>
+              <span className="font-sans text-sm font-medium text-slate-200">
+                Fait avec le vibe coding · {new Date().getFullYear()}
+              </span>
+            </div>
+
+            {/* Indicateur "En ligne" */}
+            <div className="inline-flex items-center gap-2.5 rounded-full border border-emerald-400/35 bg-emerald-500/10 px-4 py-2">
+              <span className="relative flex h-2.5 w-2.5">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400" />
+              </span>
+              <span className="font-mono text-xs font-bold uppercase tracking-widest text-emerald-200">
+                En ligne
+              </span>
+            </div>
           </div>
         </div>
       </footer>
