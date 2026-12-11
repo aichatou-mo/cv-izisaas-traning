@@ -198,35 +198,96 @@ const NAV_ITEMS = [
 ];
 
 const ABACUS_BASE = 'https://abacus.jasoncameron.dev';
-const VISITS_NAMESPACE = 'aichatou-mo-cv-portfolio-2026';
-const LIVE_NAMESPACE = 'aichatou-mo-cv-live-v2';
-const PRESENCE_WINDOW_MS = 45000;
-let visitCountedForPageLoad = false;
+const REAL_VISITS_NAMESPACE = 'aichatou-mo-cv-real-2026';
+const REAL_VISITS_KEY = 'unique_visitors';
+const WS_BROKERS = [
+  'wss://broker.hivemq.com:8884/mqtt',
+  'wss://broker.emqx.io:8084/mqtt',
+];
+const MQTT_BASE_TOPIC = 'aichatou-mo-cv-real-2026';
+const PRESENCE_PREFIX = `${MQTT_BASE_TOPIC}/presence/`;
+const VISITOR_EVENT_TOPIC = `${MQTT_BASE_TOPIC}/events/unique_visit`;
 
-function formatCount(value) {
-  return new Intl.NumberFormat('fr-FR').format(Math.max(1, Number(value) || 1));
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+function mqttEncodeString(str) {
+  const bytes = utf8Encoder.encode(str);
+  const out = new Uint8Array(2 + bytes.length);
+  out[0] = (bytes.length >> 8) & 0xff;
+  out[1] = bytes.length & 0xff;
+  out.set(bytes, 2);
+  return out;
 }
 
+function concatUint8(...arrays) {
+  const total = arrays.reduce((sum, arr) => sum + arr.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const arr of arrays) {
+    out.set(arr, offset);
+    offset += arr.length;
+  }
+  return out;
+}
+
+function buildMqttPacket(type, body) {
+  const remBytes = [];
+  let len = body.length;
+  do {
+    let digit = len % 128;
+    len = Math.floor(len / 128);
+    if (len > 0) digit |= 0x80;
+    remBytes.push(digit);
+  } while (len > 0);
+  return concatUint8(new Uint8Array([type, ...remBytes]), body);
+}
+
+function getOrCreateRealVisitorId() {
+  const storageKey = 'amo_real_visitor_uid_v1';
+  try {
+    const existing = localStorage.getItem(storageKey);
+    if (existing && existing.length >= 8) return existing;
+    const created =
+      typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `v_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    localStorage.setItem(storageKey, created);
+    return created;
+  } catch {
+    return `v_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
+
+function formatRealMetric(value) {
+  if (typeof value !== 'number' || Number.isNaN(value) || value < 0) {
+    return '…';
+  }
+  return new Intl.NumberFormat('fr-FR').format(value);
+}
+
+let initialUniqueVisitorPromise = null;
+
 function useRealtimeVisitors() {
-  const [totalVisits, setTotalVisits] = useState(() => {
-    try {
-      const cached = Number(localStorage.getItem('amo_cached_total_visits') || 0);
-      return cached > 0 ? cached : 1;
-    } catch {
-      return 1;
-    }
-  });
-  const [liveVisitors, setLiveVisitors] = useState(1);
+  // null tant que la vraie donnée serveur/WebSocket n'est pas reçue (zéro chiffre simulé)
+  const [totalVisits, setTotalVisits] = useState(null);
+  const [liveVisitors, setLiveVisitors] = useState(null);
   const [justUpdated, setJustUpdated] = useState(false);
 
   useEffect(() => {
     let isMounted = true;
-    const tabId = `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-    const peers = new Map();
-    let cloudLiveCount = 1;
-    let prevWindowCount = 1;
-    let lastWindowId = -1;
+    const visitorId = getOrCreateRealVisitorId();
+    const sessionId = `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const ownPresenceTopic = `${PRESENCE_PREFIX}${sessionId}`;
+
+    // Map<sessionId, { vid: string, receivedAt: number }>
+    const activeSessions = new Map();
+    let ws = null;
+    let brokerIdx = 0;
+    let reconnectTimer = null;
+    let heartbeatTimer = null;
     let pulseTimer = null;
+    let isConnected = false;
 
     const triggerPulse = () => {
       if (!isMounted) return;
@@ -234,114 +295,108 @@ function useRealtimeVisitors() {
       if (pulseTimer) clearTimeout(pulseTimer);
       pulseTimer = setTimeout(() => {
         if (isMounted) setJustUpdated(false);
-      }, 1200);
+      }, 1100);
     };
 
-    const computeLive = () => {
+    const recomputeRealLiveVisitors = () => {
+      if (!isMounted || !isConnected) return;
       const now = Date.now();
-      for (const [id, lastSeen] of peers.entries()) {
-        if (now - lastSeen > 10000) peers.delete(id);
+      for (const [sid, info] of activeSessions.entries()) {
+        if (sid !== sessionId && now - info.receivedAt > 38000) {
+          activeSessions.delete(sid);
+        }
       }
-      const localOpenTabs = 1 + peers.size;
-      // Pendant les 4 premières secondes d'une nouvelle fenêtre, conserver le max pour éviter tout creux
-      const elapsedInWindow = now % PRESENCE_WINDOW_MS;
-      const effectiveCloud =
-        elapsedInWindow < 4500
-          ? Math.max(cloudLiveCount, prevWindowCount)
-          : cloudLiveCount;
-      return Math.max(1, effectiveCloud, localOpenTabs);
-    };
-
-    const refreshLiveState = () => {
-      if (!isMounted) return;
-      const next = computeLive();
+      // Compte uniquement les personnes distinctes réellement connectées (1 personne avec 3 onglets = 1 visiteur)
+      const uniqueLiveIds = new Set();
+      for (const info of activeSessions.values()) {
+        if (info && info.vid) uniqueLiveIds.add(info.vid);
+      }
+      const nextCount = uniqueLiveIds.size;
       setLiveVisitors((prev) => {
-        if (next !== prev) triggerPulse();
-        return next;
+        if (prev !== null && prev !== nextCount) triggerPulse();
+        return nextCount;
       });
     };
 
-    // Synchronisation instantanée entre onglets sur le même appareil
-    let channel = null;
-    if (typeof BroadcastChannel !== 'undefined') {
-      try {
-        channel = new BroadcastChannel('amo_cv_realtime_presence');
-        channel.onmessage = (event) => {
-          const msg = event.data;
-          if (!msg || msg.tabId === tabId) return;
-          if (msg.type === 'PING' || msg.type === 'PONG') {
-            peers.set(msg.tabId, Date.now());
-            refreshLiveState();
-            if (msg.type === 'PING' && channel) {
-              channel.postMessage({ type: 'PONG', tabId });
-            }
-          } else if (msg.type === 'BYE') {
-            peers.delete(msg.tabId);
-            refreshLiveState();
-          } else if (msg.type === 'TOTAL_SYNC' && typeof msg.total === 'number') {
-            setTotalVisits((prev) => {
-              if (msg.total > prev) {
-                triggerPulse();
-                return msg.total;
-              }
-              return prev;
-            });
-          }
-        };
-        channel.postMessage({ type: 'PING', tabId });
-      } catch {
-        channel = null;
-      }
-    }
+    const publishPresence = (socket) => {
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
+      const payload = utf8Encoder.encode(JSON.stringify({ vid: visitorId }));
+      socket.send(
+        buildMqttPacket(0x31, concatUint8(mqttEncodeString(ownPresenceTopic), payload))
+      );
+      activeSessions.set(sessionId, { vid: visitorId, receivedAt: Date.now() });
+      recomputeRealLiveVisitors();
+    };
 
-    // Incrément global anti-cache mobile (Safari iOS / Chrome Android / navigateur WhatsApp)
-    const registerVisit = async () => {
-      const shouldIncrement = !visitCountedForPageLoad;
-      visitCountedForPageLoad = true;
-      const endpointAction = shouldIncrement ? 'hit' : 'get';
+    const publishNewTotalEvent = (totalValue) => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const payload = utf8Encoder.encode(JSON.stringify({ total: totalValue }));
+      ws.send(
+        buildMqttPacket(0x30, concatUint8(mqttEncodeString(VISITOR_EVENT_TOPIC), payload))
+      );
+    };
 
-      try {
-        const res = await fetch(
-          `${ABACUS_BASE}/${endpointAction}/${VISITS_NAMESPACE}/total_visits?t=${Date.now()}`,
-          {
-            method: 'GET',
-            mode: 'cors',
-            cache: 'no-store',
-          }
-        );
-        if (!res.ok) throw new Error('Counter request failed');
-        const data = await res.json();
-        if (isMounted && typeof data.value === 'number') {
-          setTotalVisits(data.value);
-          triggerPulse();
+    // 1. Compteur 100% réel de visiteurs uniques (1 appareil réel = 1 visiteur, F5 ne gonfle pas le chiffre)
+    const syncUniqueVisitors = async () => {
+      if (!initialUniqueVisitorPromise) {
+        initialUniqueVisitorPromise = (async () => {
+          let alreadyCountedOnDevice = false;
           try {
-            localStorage.setItem('amo_cached_total_visits', String(data.value));
+            alreadyCountedOnDevice =
+              localStorage.getItem('amo_unique_counted_2026') === '1';
           } catch {
-            // ignore
+            alreadyCountedOnDevice = false;
           }
-          if (channel) {
-            channel.postMessage({ type: 'TOTAL_SYNC', tabId, total: data.value });
+
+          const shouldHit = !alreadyCountedOnDevice;
+          const action = shouldHit ? 'hit' : 'get';
+
+          try {
+            const res = await fetch(
+              `${ABACUS_BASE}/${action}/${REAL_VISITS_NAMESPACE}/${REAL_VISITS_KEY}?t=${Date.now()}`,
+              {
+                method: 'GET',
+                mode: 'cors',
+                cache: 'no-store',
+              }
+            );
+            if (!res.ok) return null;
+            const data = await res.json();
+            if (typeof data.value === 'number') {
+              if (shouldHit) {
+                try {
+                  localStorage.setItem('amo_unique_counted_2026', '1');
+                } catch {
+                  // ignore
+                }
+              }
+              return { value: data.value, isNewUnique: shouldHit };
+            }
+          } catch {
+            return null;
           }
-        }
-      } catch {
-        try {
-          const nextLocal =
-            Number(localStorage.getItem('amo_cached_total_visits') || 0) +
-            (shouldIncrement ? 1 : 0);
-          const safeVal = Math.max(1, nextLocal);
-          localStorage.setItem('amo_cached_total_visits', String(safeVal));
-          if (isMounted) setTotalVisits(safeVal);
-        } catch {
-          // ignore
-        }
+          return null;
+        })();
+      }
+
+      const result = await initialUniqueVisitorPromise;
+      if (!result || typeof result.value !== 'number') return;
+
+      if (result.isNewUnique) {
+        publishNewTotalEvent(result.value);
+      }
+      if (isMounted) {
+        setTotalVisits((prev) => {
+          if (prev !== null && result.value !== prev) triggerPulse();
+          return result.value;
+        });
       }
     };
 
-    // Lecture rapide (toutes les 4s) avec anti-cache pour voir les visites des amis en direct
-    const pollTotalVisits = async () => {
+    const pollRealTotal = async () => {
       try {
         const res = await fetch(
-          `${ABACUS_BASE}/get/${VISITS_NAMESPACE}/total_visits?t=${Date.now()}`,
+          `${ABACUS_BASE}/get/${REAL_VISITS_NAMESPACE}/${REAL_VISITS_KEY}?t=${Date.now()}`,
           {
             method: 'GET',
             mode: 'cors',
@@ -352,16 +407,8 @@ function useRealtimeVisitors() {
         const data = await res.json();
         if (isMounted && typeof data.value === 'number') {
           setTotalVisits((prev) => {
-            if (data.value > prev) {
-              triggerPulse();
-              try {
-                localStorage.setItem('amo_cached_total_visits', String(data.value));
-              } catch {
-                // ignore
-              }
-              return data.value;
-            }
-            return prev;
+            if (prev !== null && data.value !== prev) triggerPulse();
+            return data.value;
           });
         }
       } catch {
@@ -369,99 +416,176 @@ function useRealtimeVisitors() {
       }
     };
 
-    // Présence active en temps réel entre tous les téléphones et ordinateurs connectés
-    const syncCloudPresence = async () => {
-      const windowId = Math.floor(Date.now() / PRESENCE_WINDOW_MS);
-      if (lastWindowId !== -1 && lastWindowId !== windowId) {
-        prevWindowCount = cloudLiveCount;
-      }
-      lastWindowId = windowId;
-
-      let alreadyHitThisWindow = false;
-      try {
-        alreadyHitThisWindow =
-          sessionStorage.getItem('amo_live_window_id') === String(windowId);
-      } catch {
-        alreadyHitThisWindow = false;
-      }
+    // 2. Connexion WebSocket temps réel pour la présence exacte en direct (MQTT over WSS + Last Will)
+    const connectRealtimeSocket = () => {
+      if (!isMounted) return;
+      const brokerUrl = WS_BROKERS[brokerIdx % WS_BROKERS.length];
 
       try {
-        const action = alreadyHitThisWindow ? 'get' : 'hit';
-        const res = await fetch(
-          `${ABACUS_BASE}/${action}/${LIVE_NAMESPACE}/w_${windowId}?t=${Date.now()}`,
-          {
-            method: 'GET',
-            mode: 'cors',
-            cache: 'no-store',
-          }
-        );
-        if (res.ok) {
-          if (!alreadyHitThisWindow) {
-            try {
-              sessionStorage.setItem('amo_live_window_id', String(windowId));
-            } catch {
-              // ignore
+        const socket = new WebSocket(brokerUrl, 'mqtt');
+        socket.binaryType = 'arraybuffer';
+        ws = socket;
+
+        socket.onopen = () => {
+          if (!isMounted || ws !== socket) return;
+          const clientId = `amo_${sessionId}_${Math.random().toString(16).slice(2, 8)}`;
+          // Flags 0x26 = CleanSession (0x02) + WillFlag (0x04) + WillRetain (0x20), KeepAlive = 25s
+          // WillMessage vide ('') => le serveur supprime automatiquement la session dès la fermeture de l'onglet
+          const varHeader = concatUint8(
+            mqttEncodeString('MQTT'),
+            new Uint8Array([4, 0x26, 0, 25])
+          );
+          const payload = concatUint8(
+            mqttEncodeString(clientId),
+            mqttEncodeString(ownPresenceTopic),
+            mqttEncodeString('')
+          );
+          socket.send(buildMqttPacket(0x10, concatUint8(varHeader, payload)));
+        };
+
+        socket.onmessage = (event) => {
+          if (!isMounted || ws !== socket) return;
+          const buf = new Uint8Array(event.data);
+          let offset = 0;
+
+          while (offset < buf.length) {
+            const header = buf[offset++];
+            let multiplier = 1;
+            let remLen = 0;
+            let digit = 0;
+            do {
+              if (offset >= buf.length) return;
+              digit = buf[offset++];
+              remLen += (digit & 0x7f) * multiplier;
+              multiplier *= 128;
+            } while ((digit & 0x80) !== 0);
+
+            if (offset + remLen > buf.length) return;
+            const body = buf.subarray(offset, offset + remLen);
+            offset += remLen;
+
+            const packetType = header & 0xf0;
+            if (packetType === 0x20) {
+              // CONNACK reçu : abonnement à toutes les présences actives et aux événements de nouveaux visiteurs
+              isConnected = true;
+              const subBody = concatUint8(
+                new Uint8Array([0, 1]),
+                mqttEncodeString(`${PRESENCE_PREFIX}+`),
+                new Uint8Array([0]),
+                mqttEncodeString(VISITOR_EVENT_TOPIC),
+                new Uint8Array([0])
+              );
+              socket.send(buildMqttPacket(0x82, subBody));
+              publishPresence(socket);
+            } else if (packetType === 0x30) {
+              // PUBLISH reçu
+              const topicLen = (body[0] << 8) | body[1];
+              const topic = utf8Decoder.decode(body.subarray(2, 2 + topicLen));
+              let payOffset = 2 + topicLen;
+              const qos = (header >> 1) & 0x03;
+              if (qos > 0) payOffset += 2;
+              const rawPayload = utf8Decoder.decode(body.subarray(payOffset));
+
+              if (topic.startsWith(PRESENCE_PREFIX)) {
+                const sid = topic.slice(PRESENCE_PREFIX.length);
+                if (!rawPayload) {
+                  activeSessions.delete(sid);
+                } else {
+                  try {
+                    const parsed = JSON.parse(rawPayload);
+                    if (parsed.off) {
+                      activeSessions.delete(sid);
+                    } else if (parsed.vid) {
+                      activeSessions.set(sid, {
+                        vid: parsed.vid,
+                        receivedAt: Date.now(),
+                      });
+                    }
+                  } catch {
+                    // ignore malformed packet
+                  }
+                }
+                recomputeRealLiveVisitors();
+              } else if (topic === VISITOR_EVENT_TOPIC && rawPayload) {
+                try {
+                  const parsed = JSON.parse(rawPayload);
+                  if (typeof parsed.total === 'number') {
+                    setTotalVisits((prev) => {
+                      if (prev === null || parsed.total > prev) {
+                        triggerPulse();
+                        return parsed.total;
+                      }
+                      return prev;
+                    });
+                  }
+                } catch {
+                  // ignore
+                }
+              }
             }
           }
-          const data = await res.json();
-          if (typeof data.value === 'number') {
-            cloudLiveCount = Math.max(1, data.value);
-            refreshLiveState();
+        };
+
+        socket.onclose = () => {
+          if (!isMounted || ws !== socket) return;
+          isConnected = false;
+          brokerIdx += 1;
+          reconnectTimer = setTimeout(connectRealtimeSocket, 2500);
+        };
+
+        socket.onerror = () => {
+          try {
+            socket.close();
+          } catch {
+            // ignore
           }
-        }
+        };
       } catch {
-        refreshLiveState();
+        brokerIdx += 1;
+        reconnectTimer = setTimeout(connectRealtimeSocket, 3000);
       }
     };
 
-    registerVisit();
-    syncCloudPresence();
+    syncUniqueVisitors();
+    connectRealtimeSocket();
 
-    const localInterval = setInterval(() => {
-      if (channel) channel.postMessage({ type: 'PING', tabId });
-      refreshLiveState();
-    }, 3000);
-
-    const cloudInterval = setInterval(() => {
-      pollTotalVisits();
-      syncCloudPresence();
-    }, 4500);
-
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        pollTotalVisits();
-        syncCloudPresence();
+    // Heartbeat WebSocket toutes les 14s + rafraîchissement du compteur unique
+    heartbeatTimer = setInterval(() => {
+      if (ws && ws.readyState === WebSocket.OPEN && isConnected) {
+        ws.send(new Uint8Array([0xc0, 0x00]));
+        publishPresence(ws);
       }
-    };
+      pollRealTotal();
+    }, 14000);
 
-    const handleUnload = () => {
-      if (channel) {
+    const clearOwnPresenceAndClose = () => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
         try {
-          channel.postMessage({ type: 'BYE', tabId });
+          // Publie un message retenu vide pour effacer immédiatement cette session chez tous les autres visiteurs
+          ws.send(
+            buildMqttPacket(
+              0x31,
+              concatUint8(mqttEncodeString(ownPresenceTopic), new Uint8Array(0))
+            )
+          );
+          ws.close();
         } catch {
           // ignore
         }
       }
     };
 
-    document.addEventListener('visibilitychange', handleVisibility);
-    window.addEventListener('beforeunload', handleUnload);
+    window.addEventListener('pagehide', clearOwnPresenceAndClose);
+    window.addEventListener('beforeunload', clearOwnPresenceAndClose);
 
     return () => {
       isMounted = false;
       if (pulseTimer) clearTimeout(pulseTimer);
-      clearInterval(localInterval);
-      clearInterval(cloudInterval);
-      document.removeEventListener('visibilitychange', handleVisibility);
-      window.removeEventListener('beforeunload', handleUnload);
-      handleUnload();
-      if (channel) {
-        try {
-          channel.close();
-        } catch {
-          // ignore
-        }
-      }
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      window.removeEventListener('pagehide', clearOwnPresenceAndClose);
+      window.removeEventListener('beforeunload', clearOwnPresenceAndClose);
+      clearOwnPresenceAndClose();
     };
   }, []);
 
@@ -1123,11 +1247,11 @@ export default function App() {
                       <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400" />
                     </span>
                     <span className="font-mono text-lg sm:text-xl font-extrabold text-emerald-300 tabular-nums leading-none">
-                      {formatCount(liveVisitors)}
+                      {formatRealMetric(liveVisitors)}
                     </span>
                   </div>
                   <span className="font-sans text-[11.5px] sm:text-sm font-semibold text-white">
-                    {liveVisitors > 1 ? 'En direct' : 'En direct'}
+                    En direct
                   </span>
                 </div>
 
@@ -1136,16 +1260,18 @@ export default function App() {
                   className="hidden sm:inline h-4 w-[1px] bg-white/20"
                 />
 
-                {/* Bloc 2 : Nombre total de visites */}
+                {/* Bloc 2 : Nombre réel de visiteurs uniques */}
                 <div className="flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 rounded-xl sm:rounded-none bg-white/[0.06] sm:bg-transparent px-2.5 py-2 sm:p-0">
                   <div className="inline-flex items-center gap-1.5">
                     <Eye className="h-4 w-4 shrink-0 text-sky-300" />
                     <span className="font-mono text-lg sm:text-xl font-extrabold text-sky-300 tabular-nums leading-none">
-                      {formatCount(totalVisits)}
+                      {formatRealMetric(totalVisits)}
                     </span>
                   </div>
                   <span className="font-sans text-[11.5px] sm:text-sm font-semibold text-white">
-                    {totalVisits > 1 ? 'Visites totales' : 'Visite totale'}
+                    {totalVisits !== null && totalVisits > 1
+                      ? 'Visiteurs uniques'
+                      : 'Visiteur unique'}
                   </span>
                 </div>
 
@@ -1778,25 +1904,27 @@ export default function App() {
                   </span>
                   <div className="min-w-0">
                     <p className="font-mono text-xl sm:text-3xl font-extrabold text-emerald-300 leading-none tabular-nums">
-                      {formatCount(liveVisitors)}
+                      {formatRealMetric(liveVisitors)}
                     </p>
                     <p className="mt-1 font-sans text-xs sm:text-sm font-semibold text-white">
-                      En ligne
+                      En direct
                     </p>
                   </div>
                 </div>
 
-                {/* Carte Total Visites */}
+                {/* Carte Total Visiteurs Uniques */}
                 <div className="flex flex-col sm:flex-row items-start sm:items-center gap-2.5 sm:gap-3.5 rounded-2xl sm:rounded-[1.5rem] border border-sky-400/35 bg-white/[0.07] px-3.5 sm:px-5 py-3.5">
                   <span className="flex h-9 w-9 sm:h-11 sm:w-11 shrink-0 items-center justify-center rounded-full bg-sky-500/20 border border-sky-400/40 text-sky-300">
                     <Users className="h-4 w-4 sm:h-5 sm:w-5" />
                   </span>
                   <div className="min-w-0">
                     <p className="font-mono text-xl sm:text-3xl font-extrabold text-sky-300 leading-none tabular-nums">
-                      {formatCount(totalVisits)}
+                      {formatRealMetric(totalVisits)}
                     </p>
                     <p className="mt-1 font-sans text-xs sm:text-sm font-semibold text-white">
-                      Visites totales
+                      {totalVisits !== null && totalVisits > 1
+                        ? 'Visiteurs réels'
+                        : 'Visiteur réel'}
                     </p>
                   </div>
                 </div>
