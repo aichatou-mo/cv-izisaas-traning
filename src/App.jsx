@@ -197,9 +197,9 @@ const NAV_ITEMS = [
   { label: 'Contact', href: '#contact' },
 ];
 
-const ABACUS_BASE = 'https://abacus.jasoncameron.dev';
-const REAL_VISITS_NAMESPACE = 'aichatou-mo-cv-real-2026';
-const REAL_VISITS_KEY = 'unique_visitors';
+const VISIT_API_ENDPOINT = '/api/visit';
+const ABACUS_READONLY_FALLBACK =
+  'https://abacus.jasoncameron.dev/get/aichatou-mo-cv-real-2026/unique_visitors';
 const WS_BROKERS = [
   'wss://broker.hivemq.com:8884/mqtt',
   'wss://broker.emqx.io:8084/mqtt',
@@ -208,8 +208,18 @@ const MQTT_BASE_TOPIC = 'aichatou-mo-cv-real-2026';
 const PRESENCE_PREFIX = `${MQTT_BASE_TOPIC}/presence/`;
 const VISITOR_EVENT_TOPIC = `${MQTT_BASE_TOPIC}/events/unique_visit`;
 
+const SAFE_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+const MAX_TRACKED_SESSIONS = 500;
+const MAX_WS_PAYLOAD_BYTES = 256;
+
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
+
+function secureRandomHex(byteLength = 12) {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
 
 function mqttEncodeString(str) {
   const bytes = utf8Encoder.encode(str);
@@ -247,20 +257,17 @@ function getOrCreateRealVisitorId() {
   const storageKey = 'amo_real_visitor_uid_v1';
   try {
     const existing = localStorage.getItem(storageKey);
-    if (existing && existing.length >= 8) return existing;
-    const created =
-      typeof crypto !== 'undefined' && crypto.randomUUID
-        ? crypto.randomUUID()
-        : `v_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    if (existing && SAFE_ID_RE.test(existing)) return existing;
+    const created = `v_${secureRandomHex(16)}`;
     localStorage.setItem(storageKey, created);
     return created;
   } catch {
-    return `v_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    return `v_${secureRandomHex(16)}`;
   }
 }
 
 function formatRealMetric(value) {
-  if (typeof value !== 'number' || Number.isNaN(value) || value < 0) {
+  if (!Number.isSafeInteger(value) || value < 0) {
     return '…';
   }
   return new Intl.NumberFormat('fr-FR').format(value);
@@ -277,7 +284,7 @@ function useRealtimeVisitors() {
   useEffect(() => {
     let isMounted = true;
     const visitorId = getOrCreateRealVisitorId();
-    const sessionId = `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const sessionId = `s_${secureRandomHex(12)}`;
     const ownPresenceTopic = `${PRESENCE_PREFIX}${sessionId}`;
 
     // Map<sessionId, { vid: string, receivedAt: number }>
@@ -288,6 +295,7 @@ function useRealtimeVisitors() {
     let heartbeatTimer = null;
     let pulseTimer = null;
     let isConnected = false;
+    let lastEventPollAt = 0;
 
     const triggerPulse = () => {
       if (!isMounted) return;
@@ -306,10 +314,9 @@ function useRealtimeVisitors() {
           activeSessions.delete(sid);
         }
       }
-      // Compte uniquement les personnes distinctes réellement connectées (1 personne avec 3 onglets = 1 visiteur)
       const uniqueLiveIds = new Set();
       for (const info of activeSessions.values()) {
-        if (info && info.vid) uniqueLiveIds.add(info.vid);
+        if (info && SAFE_ID_RE.test(info.vid)) uniqueLiveIds.add(info.vid);
       }
       const nextCount = uniqueLiveIds.size;
       setLiveVisitors((prev) => {
@@ -328,15 +335,45 @@ function useRealtimeVisitors() {
       recomputeRealLiveVisitors();
     };
 
-    const publishNewTotalEvent = (totalValue) => {
+    const notifyPeersRefreshNeeded = () => {
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      const payload = utf8Encoder.encode(JSON.stringify({ total: totalValue }));
+      const payload = utf8Encoder.encode(JSON.stringify({ ping: 1 }));
       ws.send(
         buildMqttPacket(0x30, concatUint8(mqttEncodeString(VISITOR_EVENT_TOPIC), payload))
       );
     };
 
-    // 1. Compteur 100% réel de visiteurs uniques (1 appareil réel = 1 visiteur, F5 ne gonfle pas le chiffre)
+    const pollRealTotal = async () => {
+      try {
+        let res = await fetch(`${VISIT_API_ENDPOINT}?t=${Date.now()}`, {
+          method: 'GET',
+          cache: 'no-store',
+        });
+        if (res.status === 404) {
+          res = await fetch(`${ABACUS_READONLY_FALLBACK}?t=${Date.now()}`, {
+            method: 'GET',
+            mode: 'cors',
+            cache: 'no-store',
+          });
+        }
+        if (!res.ok) return;
+        const data = await res.json();
+        if (
+          isMounted &&
+          Number.isSafeInteger(data?.value) &&
+          data.value >= 0
+        ) {
+          setTotalVisits((prev) => {
+            if (prev !== null && data.value !== prev) triggerPulse();
+            return data.value;
+          });
+        }
+      } catch {
+        // ignore network hiccup
+      }
+    };
+
+    // 1. Enregistrement sécurisé via POST /api/visit (déduplication serveur par IP hachée + filtre anti-bot)
     const syncUniqueVisitors = async () => {
       if (!initialUniqueVisitorPromise) {
         initialUniqueVisitorPromise = (async () => {
@@ -348,29 +385,49 @@ function useRealtimeVisitors() {
             alreadyCountedOnDevice = false;
           }
 
-          const shouldHit = !alreadyCountedOnDevice;
-          const action = shouldHit ? 'hit' : 'get';
+          const isAutomatedOrPrefetch =
+            Boolean(navigator.webdriver) ||
+            Boolean(document.prerendering) ||
+            /bot|crawler|spider|preview/i.test(navigator.userAgent || '');
+
+          const shouldPost = !alreadyCountedOnDevice && !isAutomatedOrPrefetch;
 
           try {
-            const res = await fetch(
-              `${ABACUS_BASE}/${action}/${REAL_VISITS_NAMESPACE}/${REAL_VISITS_KEY}?t=${Date.now()}`,
-              {
-                method: 'GET',
-                mode: 'cors',
-                cache: 'no-store',
-              }
-            );
+            const res = await fetch(VISIT_API_ENDPOINT, {
+              method: shouldPost ? 'POST' : 'GET',
+              headers: shouldPost
+                ? {
+                    'Content-Type': 'application/json',
+                    'X-Requested-With': 'amo-portfolio',
+                  }
+                : undefined,
+              body: shouldPost ? JSON.stringify({ ts: Date.now() }) : undefined,
+              cache: 'no-store',
+            });
+
+            if (res.status === 404) {
+              const roRes = await fetch(
+                `${ABACUS_READONLY_FALLBACK}?t=${Date.now()}`,
+                { method: 'GET', mode: 'cors', cache: 'no-store' }
+              );
+              if (!roRes.ok) return null;
+              const roData = await roRes.json();
+              return Number.isSafeInteger(roData?.value) && roData.value >= 0
+                ? { value: roData.value, isNewUnique: false }
+                : null;
+            }
+
             if (!res.ok) return null;
             const data = await res.json();
-            if (typeof data.value === 'number') {
-              if (shouldHit) {
+            if (Number.isSafeInteger(data?.value) && data.value >= 0) {
+              if (shouldPost) {
                 try {
                   localStorage.setItem('amo_unique_counted_2026', '1');
                 } catch {
                   // ignore
                 }
               }
-              return { value: data.value, isNewUnique: shouldHit };
+              return { value: data.value, isNewUnique: Boolean(data.counted) };
             }
           } catch {
             return null;
@@ -380,10 +437,10 @@ function useRealtimeVisitors() {
       }
 
       const result = await initialUniqueVisitorPromise;
-      if (!result || typeof result.value !== 'number') return;
+      if (!result || !Number.isSafeInteger(result.value)) return;
 
       if (result.isNewUnique) {
-        publishNewTotalEvent(result.value);
+        notifyPeersRefreshNeeded();
       }
       if (isMounted) {
         setTotalVisits((prev) => {
@@ -393,30 +450,7 @@ function useRealtimeVisitors() {
       }
     };
 
-    const pollRealTotal = async () => {
-      try {
-        const res = await fetch(
-          `${ABACUS_BASE}/get/${REAL_VISITS_NAMESPACE}/${REAL_VISITS_KEY}?t=${Date.now()}`,
-          {
-            method: 'GET',
-            mode: 'cors',
-            cache: 'no-store',
-          }
-        );
-        if (!res.ok) return;
-        const data = await res.json();
-        if (isMounted && typeof data.value === 'number') {
-          setTotalVisits((prev) => {
-            if (prev !== null && data.value !== prev) triggerPulse();
-            return data.value;
-          });
-        }
-      } catch {
-        // ignore network hiccup
-      }
-    };
-
-    // 2. Connexion WebSocket temps réel pour la présence exacte en direct (MQTT over WSS + Last Will)
+    // 2. Connexion WebSocket temps réel avec validation stricte de schéma et plafond mémoire
     const connectRealtimeSocket = () => {
       if (!isMounted) return;
       const brokerUrl = WS_BROKERS[brokerIdx % WS_BROKERS.length];
@@ -428,9 +462,7 @@ function useRealtimeVisitors() {
 
         socket.onopen = () => {
           if (!isMounted || ws !== socket) return;
-          const clientId = `amo_${sessionId}_${Math.random().toString(16).slice(2, 8)}`;
-          // Flags 0x26 = CleanSession (0x02) + WillFlag (0x04) + WillRetain (0x20), KeepAlive = 25s
-          // WillMessage vide ('') => le serveur supprime automatiquement la session dès la fermeture de l'onglet
+          const clientId = `amo_${sessionId}_${secureRandomHex(4)}`;
           const varHeader = concatUint8(
             mqttEncodeString('MQTT'),
             new Uint8Array([4, 0x26, 0, 25])
@@ -466,7 +498,6 @@ function useRealtimeVisitors() {
 
             const packetType = header & 0xf0;
             if (packetType === 0x20) {
-              // CONNACK reçu : abonnement à toutes les présences actives et aux événements de nouveaux visiteurs
               isConnected = true;
               const subBody = concatUint8(
                 new Uint8Array([0, 1]),
@@ -478,24 +509,38 @@ function useRealtimeVisitors() {
               socket.send(buildMqttPacket(0x82, subBody));
               publishPresence(socket);
             } else if (packetType === 0x30) {
-              // PUBLISH reçu
+              if (body.length < 2) continue;
               const topicLen = (body[0] << 8) | body[1];
+              if (topicLen <= 0 || topicLen > 128 || 2 + topicLen > body.length) {
+                continue;
+              }
               const topic = utf8Decoder.decode(body.subarray(2, 2 + topicLen));
               let payOffset = 2 + topicLen;
               const qos = (header >> 1) & 0x03;
               if (qos > 0) payOffset += 2;
-              const rawPayload = utf8Decoder.decode(body.subarray(payOffset));
+              if (payOffset > body.length) continue;
+
+              const payloadBytes = body.subarray(payOffset);
+              if (payloadBytes.length > MAX_WS_PAYLOAD_BYTES) continue;
+              const rawPayload = utf8Decoder.decode(payloadBytes);
 
               if (topic.startsWith(PRESENCE_PREFIX)) {
                 const sid = topic.slice(PRESENCE_PREFIX.length);
+                if (!SAFE_ID_RE.test(sid)) continue;
+
                 if (!rawPayload) {
                   activeSessions.delete(sid);
                 } else {
                   try {
                     const parsed = JSON.parse(rawPayload);
-                    if (parsed.off) {
+                    if (parsed?.off) {
                       activeSessions.delete(sid);
-                    } else if (parsed.vid) {
+                    } else if (
+                      typeof parsed?.vid === 'string' &&
+                      SAFE_ID_RE.test(parsed.vid) &&
+                      (activeSessions.has(sid) ||
+                        activeSessions.size < MAX_TRACKED_SESSIONS)
+                    ) {
                       activeSessions.set(sid, {
                         vid: parsed.vid,
                         receivedAt: Date.now(),
@@ -506,20 +551,12 @@ function useRealtimeVisitors() {
                   }
                 }
                 recomputeRealLiveVisitors();
-              } else if (topic === VISITOR_EVENT_TOPIC && rawPayload) {
-                try {
-                  const parsed = JSON.parse(rawPayload);
-                  if (typeof parsed.total === 'number') {
-                    setTotalVisits((prev) => {
-                      if (prev === null || parsed.total > prev) {
-                        triggerPulse();
-                        return parsed.total;
-                      }
-                      return prev;
-                    });
-                  }
-                } catch {
-                  // ignore
+              } else if (topic === VISITOR_EVENT_TOPIC) {
+                // Ne jamais accepter de chiffre diffusé par un pair non authentifié : relire la source API avec anti-rebond
+                const now = Date.now();
+                if (now - lastEventPollAt > 4000) {
+                  lastEventPollAt = now;
+                  pollRealTotal();
                 }
               }
             }
@@ -1111,7 +1148,7 @@ export default function App() {
               <a
                 href={WHATSAPP_URL}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 onClick={() => setMobileMenuOpen(false)}
                 className="flex w-full items-center justify-center gap-2 rounded-full bg-emerald-500 hover:bg-emerald-600 py-3 text-sm font-bold text-white shadow-md transition-colors"
               >
@@ -1799,7 +1836,7 @@ export default function App() {
                   <a
                     href={WHATSAPP_URL}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="btn-magnetic inline-flex min-h-[50px] items-center justify-center gap-2.5 rounded-full bg-emerald-500 hover:bg-emerald-600 px-7 sm:px-8 py-3.5 sm:py-4 font-sans text-sm sm:text-base font-bold text-white shadow-[0_16px_36px_-10px_rgba(16,185,129,0.55)]"
                   >
                     <MessageCircle className="h-5 w-5 shrink-0" />
@@ -1830,7 +1867,7 @@ export default function App() {
                       data-contact-link
                       href={item.href}
                       target={item.external ? '_blank' : undefined}
-                      rel={item.external ? 'noreferrer' : undefined}
+                      rel={item.external ? 'noopener noreferrer' : undefined}
                       className={`group interactive-lift min-w-0 overflow-hidden flex items-center justify-between gap-3 sm:gap-4 rounded-2xl sm:rounded-[2rem] border px-4 sm:px-6 py-3.5 sm:py-4 ${
                         item.isWhatsapp
                           ? 'border-emerald-400/60 bg-emerald-500/15 hover:border-emerald-300 hover:bg-emerald-500/25 shadow-[0_12px_30px_-10px_rgba(16,185,129,0.35)]'

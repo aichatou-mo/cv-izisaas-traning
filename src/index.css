@@ -1,6 +1,22 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
+
+@theme {
+  --color-midnight: #070B19;
+  --color-navy: #0F172A;
+  --color-slateink: #1E293B;
+  --color-ice: #F4F7FC;
+  --color-mist: #EEF2FF;
+  --color-royal-light: #38BDF8;
+  --color-royal: #2563EB;
+  --color-royal-indigo: #4F46E5;
+  --color-royal-violet: #7C3AED;
+
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-serif: "Cormorant Garamond", Georgia, serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --ease-magnetic: cubic-bezier(0.25, 0.46, 0.45, 0.94);
+}
 
 @layer base {
   :root {

@@ -1,0 +1,37 @@
+{
+  "version": 1.1,
+  "atDirectives": [
+    {
+      "name": "@theme",
+      "description": "Directive Tailwind CSS v4 permettant de déclarer les variables du système de design (couleurs, polices, animations)."
+    },
+    {
+      "name": "@utility",
+      "description": "Directive Tailwind CSS v4 permettant de créer des classes utilitaires personnalisées."
+    },
+    {
+      "name": "@custom-variant",
+      "description": "Directive Tailwind CSS v4 permettant de déclarer des variantes personnalisées."
+    },
+    {
+      "name": "@variant",
+      "description": "Directive Tailwind CSS v4 appliquant une variante dans du CSS personnalisé."
+    },
+    {
+      "name": "@apply",
+      "description": "Directive Tailwind CSS intégrant des classes utilitaires."
+    },
+    {
+      "name": "@source",
+      "description": "Directive Tailwind CSS v4 déclarant des sources supplémentaires à analyser."
+    },
+    {
+      "name": "@plugin",
+      "description": "Directive Tailwind CSS v4 chargeant un plugin."
+    },
+    {
+      "name": "@config",
+      "description": "Directive Tailwind CSS v4 chargeant un fichier de configuration JS."
+    }
+  ]
+}
